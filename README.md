@@ -255,6 +255,27 @@ See [INSTALL.md](INSTALL.md) for build instructions and
 scans `/proc` for running PostgreSQL instances. If exactly one is found, it
 attaches automatically. If multiple are found, it lists them and exits.
 
+**Containers (Docker / Podman / containerd):** pg_wait_tracer must run on the
+host (not inside the container) and attach to the container's postmaster PID
+*as seen from the host*. It auto-detects when the postmaster lives in a
+different mount namespace and transparently resolves the binary path via
+`/proc/<pid>/root/...` for ELF parsing and uprobe/USDT attachment, and uses
+`nsenter` to run `<binary> --version` inside the container's namespace.
+
+```bash
+# Find the postmaster PID on the host:
+PID=$(docker inspect -f '{{.State.Pid}}' <container>)
+# Or via pgrep (only works when the container shares the host PID namespace):
+PID=$(pgrep -xo postgres)
+
+sudo ./pg_wait_tracer --pid $PID -v
+```
+
+Requirements: `nsenter` (from util-linux, present on all modern Linux distros)
+must be on the host PATH. Dynamic `pg_wait_events` name discovery is skipped
+in container mode (hardcoded tables are used instead) since psql cannot
+reach the container's TCP port / unix socket from the host network namespace.
+
 ### Output Control
 
 | Flag | Short | Default | Description |

@@ -32,17 +32,52 @@ pid_t pgwt_find_postmaster_pid(const char *pgdata)
     return pid;
 }
 
+bool pgwt_pid_in_container(pid_t pid)
+{
+    char self_path[64], pid_path[64];
+    char self_ns[128], pid_ns[128];
+
+    snprintf(self_path, sizeof(self_path), "/proc/self/ns/mnt");
+    snprintf(pid_path, sizeof(pid_path), "/proc/%d/ns/mnt", pid);
+
+    ssize_t a = readlink(self_path, self_ns, sizeof(self_ns) - 1);
+    ssize_t b = readlink(pid_path, pid_ns,  sizeof(pid_ns)  - 1);
+    if (a < 0 || b < 0)
+        return false;  /* can't tell — assume same namespace */
+    self_ns[a] = '\0';
+    pid_ns[b]  = '\0';
+    return strcmp(self_ns, pid_ns) != 0;
+}
+
 int pgwt_find_pg_binary(pid_t pid, char *buf, size_t bufsz)
 {
+    return pgwt_find_pg_binary_ex(pid, buf, bufsz, NULL, 0, NULL);
+}
+
+int pgwt_find_pg_binary_ex(pid_t pid, char *host, size_t hsz,
+                           char *internal, size_t isz, bool *in_container)
+{
     char link[64];
+    char raw[512];
     snprintf(link, sizeof(link), "/proc/%d/exe", pid);
 
-    ssize_t n = readlink(link, buf, bufsz - 1);
+    ssize_t n = readlink(link, raw, sizeof(raw) - 1);
     if (n < 0) {
         fprintf(stderr, "readlink(%s): %s\n", link, strerror(errno));
         return -1;
     }
-    buf[n] = '\0';
+    raw[n] = '\0';
+
+    bool containerized = pgwt_pid_in_container(pid);
+    if (in_container) *in_container = containerized;
+    if (internal)     snprintf(internal, isz, "%s", raw);
+
+    if (host) {
+        if (containerized)
+            snprintf(host, hsz, "/proc/%d/root%s", pid, raw);
+        else
+            snprintf(host, hsz, "%s", raw);
+    }
     return 0;
 }
 
@@ -201,10 +236,18 @@ uint64_t pgwt_read_pointer(pid_t pid, uint64_t addr)
 
 /* ── PG Version Detection ─────────────────────────────────── */
 
-int pgwt_detect_pg_version(const char *pg_binary)
+int pgwt_detect_pg_version(const char *pg_binary, pid_t pid, bool in_container)
 {
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "%s --version 2>/dev/null", pg_binary);
+    char cmd[768];
+    if (in_container && pid > 0) {
+        /* Run inside target's mount namespace so the binary finds its
+         * in-container shared libraries (ld-linux, libc, libssl, ...). */
+        snprintf(cmd, sizeof(cmd),
+                 "nsenter -t %d -m -- '%s' --version 2>/dev/null",
+                 pid, pg_binary);
+    } else {
+        snprintf(cmd, sizeof(cmd), "'%s' --version 2>/dev/null", pg_binary);
+    }
 
     FILE *fp = popen(cmd, "r");
     if (!fp) {
@@ -212,7 +255,7 @@ int pgwt_detect_pg_version(const char *pg_binary)
         return 0;
     }
 
-    char line[256];
+    char line[256] = {0};
     int major = 0;
     if (fgets(line, sizeof(line), fp)) {
         /* Format: "postgres (PostgreSQL) 18.2" or "postgres (PostgreSQL) 14.12" */
@@ -228,6 +271,9 @@ int pgwt_detect_pg_version(const char *pg_binary)
     pclose(fp);
 
     if (major < 1 || major > 99) {
+        /* Strip trailing newline before reporting */
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
         fprintf(stderr, "WARN: cannot parse PG version from '%s'\n", line);
         return 0;
     }
@@ -471,9 +517,10 @@ pid_t pgwt_auto_discover_postmaster(bool verbose)
                 continue;
         }
 
-        /* This is a postmaster. Get exe path and version. */
+        /* This is a postmaster. Get exe path (as seen inside its own
+         * namespace, for informational display) and version. */
         char exe[256];
-        if (pgwt_find_pg_binary(pid, exe, sizeof(exe)) != 0)
+        if (pgwt_find_pg_binary_ex(pid, NULL, 0, exe, sizeof(exe), NULL) != 0)
             continue;
 
         int ver = version_from_exe(exe);
@@ -560,20 +607,32 @@ int pgwt_discover(struct pgwt_daemon *d)
     }
     d->postmaster_pid = pm_pid;
 
-    /* Discover postgres binary */
+    /* Discover postgres binary.
+     * For containerized postmasters, `binary` is the host-accessible path
+     * (/proc/<pid>/root/...) used for file operations; `binary_internal`
+     * is the path as it appears inside the container — only needed when
+     * we need to *execute* the binary (nsenter wraps the exec). */
     char binary[256];
-    if (pgwt_find_pg_binary(pm_pid, binary, sizeof(binary)) != 0) {
+    char binary_internal[256];
+    bool in_container = false;
+    if (pgwt_find_pg_binary_ex(pm_pid, binary, sizeof(binary),
+                               binary_internal, sizeof(binary_internal),
+                               &in_container) != 0) {
         fprintf(stderr, "FATAL: cannot resolve postgres binary for PID %d\n", pm_pid);
         return -1;
     }
     /* Store on heap — struct char[] fields get corrupted by adjacent overflow */
     free(d->pg_binary_saved);
     d->pg_binary_saved = strdup(binary);
-    if (d->verbose)
-        fprintf(stderr, "INFO: postgres binary: %s\n", binary);
+    if (d->verbose) {
+        fprintf(stderr, "INFO: postgres binary: %s\n", binary_internal);
+        if (in_container)
+            fprintf(stderr, "INFO: detected container — host path: %s\n", binary);
+    }
 
-    /* Detect PostgreSQL major version */
-    d->pg_major_version = pgwt_detect_pg_version(binary);
+    /* Detect PostgreSQL major version (nsenter into target's mount ns
+     * when containerized so the binary can find its shared libraries). */
+    d->pg_major_version = pgwt_detect_pg_version(binary_internal, pm_pid, in_container);
     if (d->pg_major_version == 0) {
         fprintf(stderr, "WARN: cannot detect PostgreSQL version, assuming PG18\n");
         d->pg_major_version = 18;
@@ -586,8 +645,14 @@ int pgwt_discover(struct pgwt_daemon *d)
 
     /* Load dynamic event names from the running PG instance (PG17+).
      * This overrides hardcoded tables with the actual names from this
-     * PG build, ensuring forward-compatibility with PG19+. */
-    if (d->pg_major_version >= 17) {
+     * PG build, ensuring forward-compatibility with PG19+.
+     *
+     * Skipped for containerized postmasters: psql would need both the
+     * container's mount namespace (to find its libs) and network/IPC
+     * namespaces (to reach the container's TCP port or unix socket), and
+     * the in-container postmaster.pid is not readable through the host
+     * pgdata path. Hardcoded tables are sufficient. */
+    if (d->pg_major_version >= 17 && !in_container) {
         /* Extract bindir from binary path */
         char bindir[256];
         snprintf(bindir, sizeof(bindir), "%s", binary);

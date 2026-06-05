@@ -9,8 +9,21 @@
 /* Find postmaster PID from pgdata/postmaster.pid. Returns 0 on error. */
 pid_t pgwt_find_postmaster_pid(const char *pgdata);
 
-/* Resolve absolute path to postgres binary via /proc/<pid>/exe. */
+/* True if pid runs in a different mount namespace than the calling process
+ * (i.e. inside a container). */
+bool pgwt_pid_in_container(pid_t pid);
+
+/* Resolve absolute path to postgres binary via /proc/<pid>/exe.
+ * For processes in another mount namespace (containers), the returned path is
+ * rewritten as /proc/<pid>/root/<internal_path> so that file operations from
+ * the host (open, readelf, libbpf uprobe attach) see the container's binary. */
 int pgwt_find_pg_binary(pid_t pid, char *buf, size_t bufsz);
+
+/* Like pgwt_find_pg_binary but also returns the in-namespace path (as it appears
+ * inside the container) via *internal, and sets *in_container if the process
+ * runs in a different mount namespace. Either output may be NULL. */
+int pgwt_find_pg_binary_ex(pid_t pid, char *host, size_t hsz,
+                           char *internal, size_t isz, bool *in_container);
 
 /* Find symbol value in ELF binary (using libelf).
  * Returns the raw st_value from the ELF symbol table. */
@@ -29,8 +42,10 @@ uint64_t pgwt_read_pointer(pid_t pid, uint64_t addr);
 
 /* Detect PostgreSQL major version from the postgres binary.
  * Runs "<binary> --version" and parses "postgres (PostgreSQL) XX.Y".
+ * For containerized postmasters (pid > 0 and in_container), the exec is
+ * wrapped in nsenter so the binary finds its in-container shared libraries.
  * Returns major version (e.g. 14, 15, 16, 17, 18) or 0 on error. */
-int pgwt_detect_pg_version(const char *pg_binary);
+int pgwt_detect_pg_version(const char *pg_binary, pid_t pid, bool in_container);
 
 /* Detect st_query_id offset in PgBackendStatus.
  * Tries: 1) DWARF debug info, 2) known offset table.
