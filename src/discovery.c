@@ -172,14 +172,14 @@ static uint64_t elf_base_vaddr(const char *binary)
     return (base == UINT64_MAX) ? 0 : base;
 }
 
-uint64_t pgwt_resolve_symbol(const char *binary, const char *symbol,
-                             pid_t pid, const char *binary_basename)
+uint64_t pgwt_resolve_symbol(const char *binary, const char *binary_internal,
+                             const char *symbol, pid_t pid)
 {
     uint64_t sym_val = pgwt_find_symbol_offset(binary, symbol);
     if (sym_val == 0)
         return 0;
 
-    uint64_t load_base = pgwt_find_load_base(pid, binary_basename);
+    uint64_t load_base = pgwt_find_load_base(pid, binary_internal);
     if (load_base == 0)
         return 0;
 
@@ -190,7 +190,38 @@ uint64_t pgwt_resolve_symbol(const char *binary, const char *symbol,
     return sym_val - elf_base + load_base;
 }
 
-uint64_t pgwt_find_load_base(pid_t pid, const char *binary_basename)
+/* Parse one /proc/<pid>/maps line into (start, perms, pathname).
+ * pathname points into the input buffer; returns false if the line has no
+ * pathname (anonymous mapping) or is malformed. */
+static bool parse_maps_line(char *line, uint64_t *start, char *perms,
+                            const char **pathname)
+{
+    /* Format: "<start>-<end> <perms> <offset> <dev> <inode>   <pathname>" */
+    char *p = line;
+    *start = strtoull(p, &p, 16);
+    if (*p != '-') return false;
+    while (*p && *p != ' ') p++;        /* skip to space after end addr */
+    while (*p == ' ') p++;              /* whitespace before perms */
+    /* perms = 4 chars like "r--p" */
+    if (strlen(p) < 4) return false;
+    memcpy(perms, p, 4);
+    perms[4] = '\0';
+    p += 4;
+    /* Skip 3 fields (offset, dev, inode) then any whitespace before pathname */
+    for (int i = 0; i < 3; i++) {
+        while (*p == ' ') p++;
+        while (*p && *p != ' ') p++;
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    /* Strip trailing newline */
+    char *nl = strchr(p, '\n');
+    if (nl) *nl = '\0';
+    if (!*p) return false;              /* anonymous mapping */
+    *pathname = p;
+    return true;
+}
+
+uint64_t pgwt_find_load_base(pid_t pid, const char *binary_path)
 {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/maps", pid);
@@ -201,12 +232,36 @@ uint64_t pgwt_find_load_base(pid_t pid, const char *binary_basename)
         return 0;
     }
 
+    /* Match the exact in-namespace pathname of the executable, not a basename
+     * substring — otherwise unrelated mappings whose paths contain "postgres"
+     * (data dirs like /var/lib/postgresql/..., shared libs in /usr/lib/
+     * postgresql/...) can be picked as the load base, especially on ARM64
+     * where ASLR may place them at lower VAs than the executable. */
     uint64_t base = 0;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, binary_basename) && strstr(line, "r--p")) {
-            /* First r--p mapping of the binary is the load base */
-            base = strtoull(line, NULL, 16);
+        uint64_t start;
+        char perms[5];
+        const char *pname;
+
+        if (!parse_maps_line(line, &start, perms, &pname))
+            continue;
+        if (perms[0] != 'r' || perms[3] != 'p' || perms[1] != '-')
+            continue;                   /* need r--p (read-only ELF header) */
+
+        /* Strip Linux's " (deleted)" suffix that can appear on overlayfs */
+        size_t len = strlen(pname);
+        const char *deleted = " (deleted)";
+        size_t dlen = strlen(deleted);
+        bool path_match;
+        if (len > dlen && strcmp(pname + len - dlen, deleted) == 0) {
+            path_match = (strncmp(pname, binary_path, len - dlen) == 0
+                          && binary_path[len - dlen] == '\0');
+        } else {
+            path_match = (strcmp(pname, binary_path) == 0);
+        }
+        if (path_match) {
+            base = start;
             break;
         }
     }
@@ -214,7 +269,7 @@ uint64_t pgwt_find_load_base(pid_t pid, const char *binary_basename)
 
     if (base == 0)
         fprintf(stderr, "Load base for '%s' not found in /proc/%d/maps\n",
-                binary_basename, pid);
+                binary_path, pid);
     return base;
 }
 
@@ -707,13 +762,11 @@ int pgwt_discover(struct pgwt_daemon *d)
         }
     }
 
-    /* Extract basename for /proc/pid/maps matching */
-    const char *base = strrchr(binary, '/');
-    base = base ? base + 1 : binary;
-
-    /* Resolve symbols */
-    d->my_wait_ptr_addr = pgwt_resolve_symbol(binary, "my_wait_event_info",
-                                               pm_pid, base);
+    /* Resolve symbols. binary_internal is the in-namespace path used to match
+     * the executable's mapping in /proc/<pid>/maps; binary is the host
+     * accessible path used for ELF parsing. */
+    d->my_wait_ptr_addr = pgwt_resolve_symbol(binary, binary_internal,
+                                               "my_wait_event_info", pm_pid);
     if (d->my_wait_ptr_addr == 0) {
         fprintf(stderr, "FATAL: cannot resolve 'my_wait_event_info' in %s (PID %d)\n",
                 binary, pm_pid);
@@ -730,8 +783,8 @@ int pgwt_discover(struct pgwt_daemon *d)
                 (unsigned long)ptr_val);
 
     /* Discover MyBEEntry address (for query_id attribution) */
-    d->my_be_entry_addr = pgwt_resolve_symbol(binary, "MyBEEntry",
-                                               pm_pid, base);
+    d->my_be_entry_addr = pgwt_resolve_symbol(binary, binary_internal,
+                                               "MyBEEntry", pm_pid);
     if (d->my_be_entry_addr == 0) {
         if (d->view == PGWT_VIEW_QUERY_EVENT) {
             fprintf(stderr, "FATAL: symbol 'MyBEEntry' not found — query_event view unavailable\n");

@@ -29,13 +29,20 @@ int pgwt_find_pg_binary_ex(pid_t pid, char *host, size_t hsz,
  * Returns the raw st_value from the ELF symbol table. */
 uint64_t pgwt_find_symbol_offset(const char *binary, const char *symbol);
 
-/* Find the load base address of the binary in the target process. */
-uint64_t pgwt_find_load_base(pid_t pid, const char *binary_basename);
+/* Find the load base address of the binary in the target process.
+ * `binary_path` must match exactly the pathname shown in /proc/<pid>/maps
+ * (i.e. the in-namespace path as the target process sees it, NOT the host
+ * /proc/<pid>/root rewrite). Matching by basename is unsafe — other entries
+ * in /proc/<pid>/maps (data files, shared libs in /usr/lib/postgresql/) may
+ * share the substring and sort before the executable under ASLR. */
+uint64_t pgwt_find_load_base(pid_t pid, const char *binary_path);
 
 /* Resolve a symbol to its runtime virtual address in the target process.
- * Handles both PIE (ET_DYN) and non-PIE (ET_EXEC) binaries correctly. */
-uint64_t pgwt_resolve_symbol(const char *binary, const char *symbol,
-                             pid_t pid, const char *binary_basename);
+ * Handles both PIE (ET_DYN) and non-PIE (ET_EXEC) binaries correctly.
+ * `binary` is the host-accessible path used for ELF parsing.
+ * `binary_internal` is the in-namespace path used to match /proc/<pid>/maps. */
+uint64_t pgwt_resolve_symbol(const char *binary, const char *binary_internal,
+                             const char *symbol, pid_t pid);
 
 /* Read an 8-byte pointer from /proc/<pid>/mem at addr. Returns 0 on error. */
 uint64_t pgwt_read_pointer(pid_t pid, uint64_t addr);
