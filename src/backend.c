@@ -107,7 +107,14 @@ int pgwt_scan_existing_backends(struct pgwt_daemon *d)
         if (ppid != d->postmaster_pid)
             continue;
 
-        /* This is a postgres child. Read its my_wait_event_info pointer. */
+        /* This is a postgres child. Read its my_wait_event_info pointer.
+         *
+         * For backends that are already running, this should be non-zero —
+         * a zero here either means the backend genuinely just forked (rare;
+         * narrow race) or that we resolved the wrong VA for the global
+         * my_wait_event_info (e.g. wrong ELF load base). The latter is the
+         * usual symptom for containers when /proc/<pm_pid>/maps doesn't
+         * unambiguously identify the postgres binary. */
         uint64_t ptr = pgwt_read_pointer(pid, d->my_wait_ptr_addr);
         if (ptr == 0) {
             /* Not yet initialized — treat as fresh fork */
@@ -145,10 +152,19 @@ int pgwt_scan_existing_backends(struct pgwt_daemon *d)
             char mem_path[64];
             snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", pid);
             int mem_fd = open(mem_path, O_RDONLY);
+            if (mem_fd < 0 && d->verbose)
+                fprintf(stderr, "WARN: open %s: %s (state_map pre-init skipped — "
+                        "first wait transition for PID %d will be lost)\n",
+                        mem_path, strerror(errno), pid);
             if (mem_fd >= 0) {
                 uint32_t current_wei = 0;
-                if (pread(mem_fd, &current_wei, sizeof(current_wei), ptr) ==
-                    sizeof(current_wei)) {
+                ssize_t got = pread(mem_fd, &current_wei, sizeof(current_wei), ptr);
+                if (got != (ssize_t)sizeof(current_wei) && d->verbose)
+                    fprintf(stderr, "WARN: pread(/proc/%d/mem @ 0x%lx) returned %zd "
+                            "(expected %zu): %s — state_map pre-init skipped\n",
+                            pid, (unsigned long)ptr, got, sizeof(current_wei),
+                            strerror(errno));
+                if (got == (ssize_t)sizeof(current_wei)) {
                     /* Read current query_id from MyBEEntry->st_query_id */
                     uint64_t current_qid = 0;
                     if (d->my_be_entry_addr && d->st_query_id_offset > 0) {
